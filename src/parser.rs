@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use pyo3::prelude::*;
 use pyo3::exceptions::{PyException, PyRuntimeError, PyTypeError, PyValueError};
-use pyo3::types::{PyAny};
+use pyo3::types::{PyAny, PyDict};
 
 use crate::tokens::{ParamKey, ParamVal};
 use crate::tokens::ParamKeyHashMapExt;
@@ -1400,8 +1400,21 @@ pub fn parse(
 }
 
 #[pyfunction]
+#[pyo3(signature = (cfgdict, node, prev_indent=None, defaults=true, expand_defaults=None))]
+pub fn parse_dict(
+    cfgdict: &Bound<'_, PyDict>,
+    node: Node,
+    prev_indent: Option<usize>,
+    defaults: bool,
+    expand_defaults: Option<Vec<String>>,
+) -> PyResult<Node> {
+    let mut new_lexer = Lexer::from_dict(cfgdict)?;
+    parse(&mut new_lexer, node, prev_indent, defaults, expand_defaults)
+}
+
+#[pyfunction]
 #[pyo3(signature = (cfgstr, node, prev_indent=None, defaults=true, expand_defaults=None))]
-pub fn parse_string(
+pub fn parse_str(
     cfgstr: String,
     node: Node,
     prev_indent: Option<usize>,
@@ -1449,11 +1462,18 @@ impl Tree {
         self.root.children.is_empty() && self.root.content.is_empty()
     }
 
-    #[pyo3(signature = (cfgstr, defaults=false, expand_defaults=None))]
-    pub fn parse_string(&self, cfgstr: String, defaults: bool, expand_defaults: Option<Vec<String>>) -> PyResult<Self> {
+    #[pyo3(signature = (cfgdict, defaults=false, expand_defaults=None))]
+    pub fn parse_dict(&self, cfgdict: &Bound<'_, PyDict>, defaults: bool, expand_defaults: Option<Vec<String>>) -> PyResult<Self> {
         let mut node = self.root.as_ref().clone();
         node.filename = "<string>".to_string();
-        Ok(Self { root: Rc::new(parse_string(cfgstr, node, None, defaults, expand_defaults)?) })
+        Ok(Self { root: Rc::new(parse_dict(cfgdict, node, None, defaults, expand_defaults)?) })
+    }
+
+    #[pyo3(signature = (cfgstr, defaults=false, expand_defaults=None))]
+    pub fn parse_str(&self, cfgstr: String, defaults: bool, expand_defaults: Option<Vec<String>>) -> PyResult<Self> {
+        let mut node = self.root.as_ref().clone();
+        node.filename = "<string>".to_string();
+        Ok(Self { root: Rc::new(parse_str(cfgstr, node, None, defaults, expand_defaults)?) })
     }
 
     #[pyo3(signature = (cfgfile, defaults=false, expand_defaults=None))]
@@ -1465,6 +1485,86 @@ impl Tree {
 }
 
 type FailedCase = (Vec<Label>, Vec<ContentStep>, Vec<ContentStep>);
+
+/// Choices belonging to one result, without the iterator's continuation state.
+#[derive(Debug, Default)]
+struct Selection {
+    children: HashMap<u64, usize>,
+    joins: HashMap<u64, Vec<Rc<Selection>>>,
+}
+
+/// A selected variant and its already evaluated parameters.
+#[pyclass(from_py_object, frozen, unsendable)]
+#[derive(Debug, Clone)]
+pub struct Params {
+    dictionary: Rc<HashMap<ParamKey, ParamVal>>,
+    root: Rc<Node>,
+    selection: Rc<Selection>,
+    context: Vec<Label>,
+    only: Vec<Filters>,
+    no: Vec<Filters>,
+    #[pyo3(get)]
+    defaults: bool,
+    #[pyo3(get)]
+    expand_defaults: Vec<String>,
+}
+
+#[pymethods]
+impl Params {
+    /// Share the immutable syntax needed to extend this selected result.
+    #[getter]
+    fn ast(&self) -> Tree {
+        Tree { root: Rc::clone(&self.root) }
+    }
+
+    /// Namespace resumed parsing prefixes by their immutable AST, not their selection.
+    #[getter]
+    fn _ast_key(&self) -> usize {
+        Rc::as_ptr(&self.root) as usize
+    }
+
+    /// Return a detached dictionary so callers cannot alter the cached result.
+    pub fn get_dict(&self) -> HashMap<ParamKey, ParamVal> {
+        self.dictionary.as_ref().clone()
+    }
+
+    #[getter]
+    fn ctx(&self) -> Vec<Label> {
+        self.context.clone()
+    }
+
+    #[getter]
+    fn only_filters(&self) -> Vec<Filters> {
+        self.only.clone()
+    }
+
+    #[getter]
+    fn no_filters(&self) -> Vec<Filters> {
+        self.no.clone()
+    }
+
+    /// Check one-time only/no restrictions without traversing or modifying syntax.
+    pub fn matches(&self, restriction: String) -> PyResult<bool> {
+        let node = parse_str(restriction, Node::new(), None, false, None)?;
+        if !node.children.is_empty() || node.content.iter().any(|step| match &step.content_type {
+            ContentType::Filters(Filters::OnlyFilter { .. } | Filters::NoFilter { .. }) => false,
+            // The parser flushes an empty assignment batch before each filter.
+            ContentType::Tokens(Tokens::LApplyDict(_, dictionary)) => !dictionary.is_empty(),
+            _ => true,
+        }) {
+            return Err(PyValueError::new_err("Expected only/no filters"));
+        }
+        Ok(node.content.iter().all(|step| match &step.content_type {
+            ContentType::Filters(filter @ Filters::OnlyFilter { .. }) => filter.match_ctx(&self.context),
+            ContentType::Filters(filter @ Filters::NoFilter { .. }) => !filter.match_ctx(&self.context),
+            _ => true,
+        }))
+    }
+
+    pub fn belongs_to(&self, tree: &Tree) -> bool {
+        Rc::ptr_eq(&self.root, &tree.root)
+    }
+}
 
 enum TraversalStep {
     Join(usize, usize),
@@ -1488,6 +1588,7 @@ pub struct PreDict {
     processed_content: Vec<Option<Vec<ContentStep>>>,
     join_width: Vec<usize>,
     failed_cases: HashMap<u64, VecDeque<FailedCase>>,
+    selection: Option<Rc<Selection>>,
     #[pyo3(get)]
     pub route: Vec<Option<usize>>,
     #[pyo3(get)]
@@ -1575,6 +1676,7 @@ impl PreDict {
             processed_content: Vec::new(),
             join_width: Vec::new(),
             failed_cases: HashMap::new(),
+            selection: None,
             route: Vec::new(),
             joins: Vec::new(),
             join_dicts: Vec::new(),
@@ -1613,6 +1715,31 @@ impl PreDict {
 
     pub fn update_from_tree(&mut self, ast: &Tree) -> PyResult<bool> {
         self.update_from_node(Rc::clone(&ast.root), None)
+    }
+
+    /// Restrict traversal to the saved choices, including individual join operands.
+    pub fn select(&mut self, params: &Params) {
+        self.selection = Some(Rc::clone(&params.selection));
+    }
+
+    /// Advance once and export the result independently of this mutable iterator.
+    pub fn get_params(&mut self) -> PyResult<Option<Params>> {
+        let Some(dictionary) = self.get_dicts(true, true)? else {
+            return Ok(None);
+        };
+        let mut only = Vec::new();
+        let mut no = Vec::new();
+        let context = self.collect_context(&mut only, &mut no);
+        Ok(Some(Params {
+            dictionary: Rc::new(dictionary),
+            root: Rc::clone(&self.branch[0]),
+            selection: self.snapshot_selection(),
+            context,
+            only,
+            no,
+            defaults: self.defaults,
+            expand_defaults: self.expand_defaults.clone(),
+        }))
     }
 
     fn reset_from_last_node(&mut self) {
@@ -1699,6 +1826,59 @@ impl PreDict {
 }
 
 impl PreDict {
+    fn snapshot_selection(&self) -> Rc<Selection> {
+        let mut selection = Selection::default();
+        for (depth, node) in self.branch.iter().enumerate() {
+            if let Some(children) = &self.join_pre_dicts[depth] {
+                selection.joins.insert(node.id, children.iter().flatten()
+                    .map(Self::snapshot_selection).collect());
+            } else if let Some(index) = self.route[depth]
+                && index < node.children.len() {
+                    selection.children.insert(node.id, index);
+                }
+        }
+        Rc::new(selection)
+    }
+
+    fn collect_context(&self, only: &mut Vec<Filters>, no: &mut Vec<Filters>) -> Vec<Label> {
+        if let Some(children) = self.join_pre_dicts.iter().flatten().next() {
+            let mut context: Vec<Label> = Vec::new();
+            for child in children.iter().flatten() {
+                let next = child.collect_context(only, no);
+                let mut common = context.iter().zip(&next)
+                    .take_while(|(left, right)| left.long_name == right.long_name).count();
+                if common > 0 && common == context.len().min(next.len()) {
+                    common -= 1;
+                }
+                context.extend_from_slice(&next[common..]);
+            }
+            return context;
+        }
+        let ctx = self.ctx();
+        if !ctx.is_empty() {
+            only.push(Filters::OnlyFilter {
+                filter: vec![vec![ctx.clone()]],
+                line: "Selected variant".to_string(),
+            });
+        }
+        fn collect(content: &[ContentStep], ctx: &[Label], only: &mut Vec<Filters>, no: &mut Vec<Filters>) {
+            for step in content {
+                match &step.content_type {
+                    ContentType::Filters(filter @ Filters::OnlyFilter { .. }) => only.push(filter.clone()),
+                    ContentType::Filters(filter @ Filters::NoFilter { .. }) => no.push(filter.clone()),
+                    ContentType::Node(node) if node.condition.as_ref().is_some_and(|filter| filter.requires_action(ctx, &[])) => {
+                        collect(&node.content, ctx, only, no);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for node in &self.branch {
+            collect(&node.content, &ctx, only, no);
+        }
+        ctx
+    }
+
     fn iter_final_content(&self) -> impl Iterator<Item = &ContentStep> {
         self._content.last().into_iter().flatten()
             .chain(self._ctx_content.last().into_iter().flatten())
@@ -1992,6 +2172,10 @@ impl PreDict {
                 self.prepare_joins(depth);
             }
             if let Some(joins) = &self.joins[depth] {
+                if let Some(selected) = self.selection.as_ref().and_then(|s| s.joins.get(&self.branch[depth].id))
+                    && selected.len() != joins.len() {
+                        return Err(PyValueError::new_err("Cannot change the operands of a selected join"));
+                    }
                 let dicts = self.join_dicts.get(depth).ok_or_else(||
                     PyValueError::new_err(format!("Join dicts index out of bounds: {depth}")))?.as_ref().ok_or_else(||
                     PyValueError::new_err(format!("Join dicts not initialized at depth {depth}")))?;
@@ -2012,7 +2196,8 @@ impl PreDict {
             }
 
             if self.route[depth].is_none() {
-                self.route[depth] = Some(0);
+                self.route[depth] = Some(self.selection.as_ref()
+                    .and_then(|s| s.children.get(&self.branch[depth].id)).copied().unwrap_or(0));
                 if self.branch[depth].children.is_empty() {
                     let mut dict = self.get_dict()?;
                     apply_suffix_bounds(&mut dict);
@@ -2022,6 +2207,12 @@ impl PreDict {
             let Some(child_index) = self.route[depth] else {
                 return Err(PyValueError::new_err("Pre-dictionary route not initialized"));
             };
+            if self.selection.as_ref().and_then(|s| s.children.get(&self.branch[depth].id))
+                .is_some_and(|selected| *selected != child_index) {
+                self.route[depth] = Some(self.branch[depth].children.len());
+                // Continue below to backtrack, rather than entering a sibling.
+            }
+            let child_index = self.route[depth].unwrap_or(child_index);
             if child_index < self.branch[depth].children.len() {
                 let child = Rc::clone(&self.branch[depth].children[child_index]);
                 let updated = self.update_from_node(child, None)?;
@@ -2097,6 +2288,10 @@ impl PreDict {
                             ));
                         // every joined variant starts from this shared join node under its own only-filter
                         let node = &current.branch[depth];
+                        child.selection = current.selection.as_ref()
+                            .map(|selection| selection.joins.get(&node.id)
+                                .and_then(|children| children.get(width)).cloned()
+                                .unwrap_or_else(|| Rc::clone(selection)));
                         // an existing node with this ID on the child's branch means initialization happened
                         let initialized = if child.branch.contains(node) {
                             // preserve the saved continuation instead of entering the same node again
@@ -2510,7 +2705,7 @@ mod tests {
 
     #[test]
     fn test_advance_stops_at_dict() {
-        let root = parse_string(
+        let root = parse_str(
             "variants:\n    - first:\n    - rejected:\n        only missing\n    - last:\n".to_string(),
             Node::new(), None, false, None,
         ).unwrap();
@@ -2528,7 +2723,7 @@ mod tests {
 
     #[test]
     fn test_advance_stops_at_join() {
-        let root = parse_string(
+        let root = parse_str(
             "variants:\n    - a:\n    - b:\njoin a b\n".to_string(),
             Node::new(), None, false, None,
         ).unwrap();
@@ -2542,7 +2737,7 @@ mod tests {
 
     #[test]
     fn test_advance_continues_and_exhausts_join() {
-        let root = parse_string(
+        let root = parse_str(
             "variants:\n    - a:\n    - b:\nvariants:\n    - joined:\n        join a b\n    - plain:\n".to_string(),
             Node::new(), None, false, None,
         ).unwrap();
@@ -2632,7 +2827,7 @@ mod tests {
     #[test]
     fn test_next_dict_reuses_join_predicts() {
         // two join pre-dicts with two alternatives each exercise cache reuse and replacement
-        let root = parse_string(
+        let root = parse_str(
             "variants:\n    - x:\n    - y:\nvariants:\n    - a:\n    - b:\njoin a b\n".to_string(),
             Node::new(), None, false, None,
         ).unwrap();
@@ -2682,7 +2877,7 @@ mod tests {
             (ContentType::Node(Rc::new(Node::new())), true),
             (ContentType::String("invalid dictionary content".to_string()), false),
         ] {
-            let root = parse_string(
+            let root = parse_str(
                 "variants:\n    - a:\n    - b:\njoin a b\n".to_string(),
                 Node::new(), None, false, None,
             ).unwrap();
@@ -2723,7 +2918,7 @@ mod tests {
 
     #[test]
     fn test_pre_dict_failed_case_reuse() {
-        let node = Rc::new(parse_string(
+        let node = Rc::new(parse_str(
             "only test2\n".to_string(), Node::new(), None, false, None,
         ).unwrap());
         let mut failed = PreDict::default();
@@ -2753,7 +2948,7 @@ mod tests {
 
     #[test]
     fn test_tree_traversal_and_further_parsing() {
-        let ast = Tree::new(None).parse_string(
+        let ast = Tree::new(None).parse_str(
             "variants:\n    - a:\n    - b:\n".to_string(), false, None,
         ).unwrap();
         let common = &ast.root.children[0].children[0];
@@ -2769,8 +2964,9 @@ mod tests {
         for (original, shared) in pre_dict.branch.iter().zip(&copied.branch) {
             assert!(Rc::ptr_eq(original, shared));
         }
-        let extended = ast.parse_string("extra = value\n".to_string(), false, None).unwrap();
+        let extended = ast.parse_str("extra = value\n".to_string(), false, None).unwrap();
         assert!(!Rc::ptr_eq(&ast.root, &extended.root));
         assert!(Rc::ptr_eq(&ast.root.children[0], &extended.root.children[0]));
     }
+
 }

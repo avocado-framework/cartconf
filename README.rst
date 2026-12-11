@@ -113,6 +113,16 @@ The Rust library and its ``cartconf`` binary use the same parser implementation:
     cargo build
     cargo run -- tests/example1.cfg -- "no qemu_kvm_centos"
 
+Both command-line parsers accept repeatable ``-D/--dict KEY=VALUE`` options.
+They parse the file first, then extra configuration strings, then dictionary
+assignments in option order. For example::
+
+    cargo run -- --dict word=overwritten --dict 'reference=${word}' tests/example2.cfg -- "only a"
+    ./parse.py --dict word=overwritten --dict 'reference=${word}' tests/example2.cfg -- "only a"
+
+Each option supplies a one-entry dictionary to ``parse_dict()``. Values follow
+the usual configuration quoting and substitution rules; an empty value is valid.
+
 Rust consumers can use the public API directly::
 
     use cartconf::{parse_dicts, ParamKeyHashMapExt};
@@ -150,9 +160,14 @@ machine:
   inspection. Nodes carry no traversal state or failure history.
 
 * ``Tree`` holds the root of an immutable abstract syntax tree (AST). Its
-  ``parse_file()`` and ``parse_string()`` methods return a new snapshot, copying
-  the root and sharing existing descendants. Retaining a tree therefore
-  preserves a configuration independently of later parsing.
+  ``parse_dict()``, ``parse_str()`` and ``parse_file()`` methods return a new
+  snapshot, copying the root and sharing existing descendants. Retaining a tree
+  therefore preserves a configuration independently of later parsing.
+  Dictionary parsing accepts a Python dictionary in insertion order, using the
+  same Python-facing entry point as string and file parsing.
+  Dictionary entries feed the reader one assignment at a time, without building
+  one combined configuration string. They reuse the same lexer and parser as
+  strings and files, preserving quoting, substitution and multiline syntax.
 
 * ``PreDict`` is a stateful dictionary evaluator. Its branch holds shared nodes;
   traversal frames accumulate context, content, names and dependencies.
@@ -172,6 +187,57 @@ machine:
   Parsing replaces that snapshot. Each active ``get_dicts_gen()`` iterator owns
   a fresh ``PreDict`` and can interleave with others; further parsing leaves its
   snapshot unchanged.
+
+  ``iter_params()`` yields the same dictionaries, raising
+  ``cartconf.parser.EmptyCartesianProduct`` when no variant exists.
+  ``get_params(dict_index=0, verbose=False)`` selects one dictionary by its
+  zero-based index and raises ``ValueError`` if that index is unavailable.
+  With ``verbose=True`` it prints every variant's short name in a single
+  traversal while retaining the requested selection. Both methods return
+  ordinary Python dictionaries. ``str(parser)`` describes its parsing inputs.
+
+  ``parse_dict(parameters)``, ``parse_str(text)`` and ``parse_file(path)``
+  parse immediately, in the order called. The Python wrapper snapshots dictionary
+  entries for caching and forwards them to Rust, where they become
+  ``key = value`` assignments in insertion order, using the same quoting and
+  substitution rules as configuration strings. For example, parsing a base file,
+  then a restriction string, then an overwrite dictionary applies all three
+  inputs in that order::
+
+      from cartconf.parser import Parser
+
+      parser = Parser("tests/example2.cfg")
+      parser.parse_str("only a\n")
+      parser.parse_dict({"word": "overwritten", "reference": "${word}"})
+
+  Its read-only ``steps`` tuple records successful top-level parsing calls as
+  ``("dict", assignments)``, ``("str", text)`` or ``("file", path)`` entries
+  in order. Dictionary steps retain assignment text, so later changes to the
+  input dictionary do not alter the history. Includes are
+  represented by their enclosing call; file entries retain the supplied path,
+  not a copy of the file contents. Failed calls leave the AST and history intact.
+
+  ``copy.copy(parser)`` shares the immutable AST and history while copying the
+  mutable ``expand_defaults`` option. Each copy can then parse further inputs
+  independently, without replaying earlier steps. Parsing remains immediate;
+  history is a record of calls through ``Parser``, not a deferred recipe or a
+  reconstruction of an AST assigned directly by a caller.
+
+  Parsers reuse AST snapshots for matching prefixes of parsing calls. The cache
+  is a nested tree with an AST and child entries at each step, shared between
+  parser instances in the same thread. Each step's key includes its input kind,
+  content, ``defaults``, a snapshot of ``expand_defaults`` and the working
+  directory used to resolve relative paths. Parser copies share immutable ASTs;
+  each dictionary iterator still owns its own evaluation state. Directly
+  assigning ``ast`` bypasses caching when it no longer matches the recorded
+  prefix.
+
+  Files and their includes are assumed unchanged while cached.
+  Call ``Parser.clear_cache()`` after editing configuration files,
+  then start a new parser, or use ``Parser(cache=False)`` to always parse fresh
+  inputs. Clearing the current thread's cache leaves existing parser snapshots
+  intact. A cleared prefix must be parsed by a new parser before it can be
+  reused again.
 
 There are additional structures for ``ContentStep``, ``Label`` and even ``Lexer``
 and ``Reader`` as well as low level enums for ``Tokens`` and ``Filters`` but the
