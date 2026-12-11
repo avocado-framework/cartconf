@@ -195,6 +195,22 @@ class Parser(object):
         self._steps += ((kind, history),)
         self._cache_keys += (key,)
 
+    @classmethod
+    def from_params(cls, params: Params) -> "Parser":
+        """Resume a selected snapshot without retaining its original parser."""
+        resumed = cls(defaults=params.defaults, expand_defaults=params.expand_defaults)
+        resumed.ast = params.ast
+        if resumed.cache:
+            if not hasattr(cls._parse_cache, "entries"):
+                cls.clear_cache()
+            key = ("snapshot", params._ast_key)
+            entry = cls._parse_cache.entries.setdefault(
+                key, {"ast": resumed.ast, "children": {}}
+            )
+            resumed.ast = entry["ast"]
+            resumed._cache_keys = (key,)
+        return resumed.select(params)
+
     def select(self, params: Params) -> "Parser":
         """Copy this recipe with one exported result selected and cached."""
         if not params.belongs_to(self.ast):

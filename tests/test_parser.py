@@ -215,6 +215,64 @@ class TreeTest(unittest.TestCase):
 
 class ParamsTest(unittest.TestCase):
 
+    def test_resume_without_the_original_parser(self):
+        config = parser.Parser()
+        config.parse_str(
+            "variants:\n    - same:\n        value = first\n    - same:\n        value = second\n"
+        )
+        variant = list(config.get_params_gen())[1]
+        expected = variant.get_dict()
+        del config
+        with mock.patch.object(
+            parser, "PreDict", side_effect=AssertionError("Repeated traversal")
+        ):
+            resumed = parser.Parser.from_params(variant)
+            self.assertEqual(resumed.get_params(), expected)
+            self.assertIs(next(resumed.get_params_gen()), variant)
+            self.assertTrue(variant.matches("only same\n"))
+        resumed.parse_dict({"extra": "later"})
+        self.assertEqual(list(resumed.iter_params()), [{**expected, "extra": "later"}])
+        self.assertEqual(variant.get_dict(), expected)
+
+    def test_resumed_siblings_and_prefix_cache_are_independent(self):
+        config = parser.Parser(defaults=True, expand_defaults=["os"])
+        config.parse_str("variants os:\n    - @Fedora:\n    - Ubuntu:\n")
+        variant = list(config.get_params_gen())[1]
+        left = parser.Parser.from_params(variant)
+        right = parser.Parser.from_params(variant)
+        self.assertTrue(left.defaults)
+        self.assertEqual(left.expand_defaults, ["os"])
+        left.parse_dict({"value": "left"})
+        right.parse_dict({"value": "right"})
+        self.assertEqual(left.get_params()["value"], "left")
+        self.assertEqual(right.get_params()["value"], "right")
+        self.assertNotIn("value", variant.get_dict())
+        config.parse_dict({"value": "source"})
+        updated = next(config.get_params_gen())
+        resumed = parser.Parser.from_params(updated)
+        self.assertEqual(resumed.get_params()["value"], "source")
+        fresh = parser.Parser()
+        fresh.parse_dict({"value": "left"})
+        self.assertEqual(fresh.get_params()["name"], "")
+
+    def test_resumed_variants_share_cached_extensions(self):
+        config = parser.Parser()
+        config.parse_str("variants:\n    - a:\n    - b:\n")
+        first, second = list(config.get_params_gen())
+        with tempfile.TemporaryDirectory() as directory:
+            filename = Path(directory, "extension.cfg")
+            filename.write_text("value = extra\n")
+            left = parser.Parser.from_params(first)
+            left.parse_file(str(filename))
+            filename.unlink()
+            right = parser.Parser.from_params(second)
+            right.parse_file(str(filename))
+        self.assertIs(left.ast, right.ast)
+        self.assertEqual(left.get_params()["name"], "a")
+        self.assertEqual(right.get_params()["name"], "b")
+        self.assertEqual(right.get_params()["value"], "extra")
+        self.assertNotIn("value", first.get_dict())
+
     def test_cached_selection_is_detached(self):
         config = parser.Parser()
         config.parse_str("variants:\n    - a:\n    - b:\n")
@@ -301,7 +359,7 @@ class ParamsTest(unittest.TestCase):
         variants = list(config.get_params_gen())
         self.assertEqual([item.get_dict() for item in variants], expected)
         for variant, dictionary in zip(variants, expected):
-            selected = config.select(variant)
+            selected = parser.Parser.from_params(variant)
             selected.parse_dict({"extra": "later"})
             self.assertEqual(
                 list(selected.iter_params()), [{**dictionary, "extra": "later"}]
@@ -316,7 +374,7 @@ class ParamsTest(unittest.TestCase):
         config.parse_str(
             "variants:\n    - a:\n        later:\n            value = deferred\n    - b:\n"
         )
-        selected = config.select(next(config.get_params_gen()))
+        selected = parser.Parser.from_params(next(config.get_params_gen()))
         selected.parse_str("variants:\n    - later:\n    - other:\n")
         dictionaries = list(selected.iter_params())
         self.assertEqual(
