@@ -1511,6 +1511,18 @@ pub struct Params {
 
 #[pymethods]
 impl Params {
+    /// Share the immutable syntax needed to extend this selected result.
+    #[getter]
+    fn ast(&self) -> Tree {
+        Tree { root: Rc::clone(&self.root) }
+    }
+
+    /// Namespace resumed parsing prefixes by their immutable AST, not their selection.
+    #[getter]
+    fn _ast_key(&self) -> usize {
+        Rc::as_ptr(&self.root) as usize
+    }
+
     /// Return a detached dictionary so callers cannot alter the cached result.
     pub fn get_dict(&self) -> HashMap<ParamKey, ParamVal> {
         self.dictionary.as_ref().clone()
