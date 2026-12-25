@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::fmt::{Debug, Display};
@@ -950,6 +950,8 @@ impl Node {
     ) -> PyResult<Node> {
         let mut already_default = false;
         let mut node4 = Node::new();
+        let mut names = HashSet::new();
+        let mut long_names = HashSet::new();
 
         if !dict.is_empty() {
             self.apply_dict(lexer, dict);
@@ -1053,7 +1055,8 @@ impl Node {
             // Create and parse the variant node
             let mut node2 = Node::new();
             node2.children.push_back(Rc::clone(&parent));
-            node2.update_labels(self.labels.clone());
+            // The parent labels are already unique and in source order.
+            node2.labels = self.labels.clone();
 
             if !variant_name.is_empty() {
                 node2.add_content(
@@ -1139,9 +1142,20 @@ impl Node {
                 ),
             );
 
-            // Update labels (move out fields since we appended clones)
-            node4.update_labels(node3.labels.clone());
-            node4.update_labels(node3.name.clone());
+            // Match Label::eq without scanning all previous siblings. An
+            // unqualified label matches any earlier label with the same name.
+            for label in node3.labels.iter().chain(&node3.name) {
+                let seen = if label.var_name.is_some() {
+                    long_names.contains(&label.long_name)
+                } else {
+                    names.contains(&label.name)
+                };
+                if !seen {
+                    names.insert(label.name.clone());
+                    long_names.insert(label.long_name.clone());
+                    node4.labels.push(label.clone());
+                }
+            }
 
             // Add node to children
             if node3.default && defaults {
@@ -2506,6 +2520,16 @@ mod tests {
         let children = parent_node.get_children();
         assert_eq!(children.len(), 1);
         assert_eq!(children[0], node);
+    }
+
+    #[test]
+    fn test_variant_label_order_and_qualification() {
+        let config = "variants os:\n    - red:\n    - green:\n\
+                      variants:\n    - red:\n    - blue:\n\
+                      variants flavor:\n    - red:\n    - blue:\n";
+        let root = parse_string(config.into(), Node::new(), None, false, None).unwrap();
+        let labels: Vec<_> = root.labels.iter().map(|l| l.long_name.as_str()).collect();
+        assert_eq!(labels, ["(os=red)", "(os=green)", "blue", "(flavor=red)", "(flavor=blue)"]);
     }
 
     #[test]
