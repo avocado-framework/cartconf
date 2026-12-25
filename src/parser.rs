@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::fmt::{Debug, Display};
@@ -305,14 +305,6 @@ impl Node {
             let p1 = &n1[p.len()..];
             let p2 = &n2[p.len()..];
             format!("{}{}{}", p, p1, p2)
-        }
-    }
-
-    pub fn update_labels(&mut self, new_labels: Vec<Label>) {
-        for label in new_labels {
-            if !self.labels.contains(&label) {
-                self.labels.push(label);
-            }
         }
     }
 
@@ -950,6 +942,8 @@ impl Node {
     ) -> PyResult<Node> {
         let mut already_default = false;
         let mut node4 = Node::new();
+        let mut names = HashSet::new();
+        let mut long_names = HashSet::new();
 
         if !dict.is_empty() {
             self.apply_dict(lexer, dict);
@@ -1053,7 +1047,8 @@ impl Node {
             // Create and parse the variant node
             let mut node2 = Node::new();
             node2.children.push_back(Rc::clone(&parent));
-            node2.update_labels(self.labels.clone());
+            // The parent labels are already unique and in source order
+            node2.labels = self.labels.clone();
 
             if !variant_name.is_empty() {
                 node2.add_content(
@@ -1139,9 +1134,19 @@ impl Node {
                 ),
             );
 
-            // Update labels (move out fields since we appended clones)
-            node4.update_labels(node3.labels.clone());
-            node4.update_labels(node3.name.clone());
+            // Replicate Label::eq semantics using constant-time hashset lookups
+            for label in node3.labels.iter().chain(&node3.name) {
+                let seen = if label.var_name.is_some() {
+                    long_names.contains(&label.long_name)
+                } else {
+                    names.contains(&label.name)
+                };
+                if !seen {
+                    names.insert(label.name.clone());
+                    long_names.insert(label.long_name.clone());
+                    node4.labels.push(label.clone());
+                }
+            }
 
             // Add node to children
             if node3.default && defaults {
@@ -2463,12 +2468,13 @@ mod tests {
 
     #[test]
     fn test_apply_variant() {
-        // content: "- test:"
-        let mut lexer = Lexer::new(Some("- test:"), None).expect("Failed to create lexer");
+        let config = "    - red:\n    - blue:\n        variants:\n            - red:\n            - blue:\n";
+        let mut lexer = Lexer::new(Some(config), None).expect("Failed to create lexer");
         let _ = lexer.get_next_token(Some(&[TokenKind::LIndent]), None).expect("indent");
         let _ = lexer.get_next_token(Some(&[TokenKind::LVariant]), None).expect("dash");
 
         let mut node = Node::new();
+        node.labels.push(Label::new("os".into(), Some("red".into())));
         let mut dict: HashMap<ParamKey, ParamVal> = HashMap::new();
         dict.insert_str("key1", "value1".to_string().into());
         let mut meta = HashMap::new();
@@ -2476,8 +2482,9 @@ mod tests {
         let grandparent_node = node.apply_variant(
             &mut lexer,
             dict,
-            0,
-            "test".to_string(),
+            4,
+            // directly supplied before the remaining config
+            "flavor".to_string(),
             0,
             &mut meta,
             false,
@@ -2494,13 +2501,18 @@ mod tests {
             other => panic!("Unexpected parent content: {:?}", other),
         }
 
-        // grandparent node should have one child (the variant) whose name is "test"
+        // grandparent labels have specific order and deduplication one can assert where
+        // plain red matches (os=red), while (flavor=blue) remains distinct from plain blue
+        let labels: Vec<_> = grandparent_node.labels.iter().map(|l| l.long_name.as_str()).collect();
+        assert_eq!(labels, ["(os=red)", "(flavor=red)", "blue", "(flavor=blue)"]);
+
         let parents = grandparent_node.get_children();
-        assert_eq!(parents.len(), 1);
+        // the expanded configuration declares both red and blue as sibling variants
+        assert_eq!(parents.len(), 2);
         let parent_node = &parents[0];
         assert_eq!(parent_node.name.len(), 1);
         assert!(matches!(parent_node.name[0], Label { .. }));
-        assert_eq!(parent_node.name[0].name, "test".to_string());
+        assert_eq!(parent_node.name[0].name, "red".to_string());
 
         // child should include the original grand child as its child
         let children = parent_node.get_children();
