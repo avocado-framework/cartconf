@@ -1,12 +1,19 @@
 #!/usr/bin/python
 
 import unittest
+import ast
 import copy
 import os
 import gzip
 import sys
+import subprocess
 import collections
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+from unittest import mock
 
 # simple magic for using scripts within a source tree
 basedir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -100,17 +107,39 @@ class LabelTest(unittest.TestCase):
 
 class TreeTest(unittest.TestCase):
 
+    def test_parse_dict(self):
+        """Both Rust bindings accept ordered mappings and stringify values."""
+        parameters = {"value": 42, "reference": "${value}", "quoted": "'hello world'"}
+        base = parser.Tree().parse_str("value = original\n")
+        snapshots = (
+            base.parse_dict(parameters),
+            parser.Tree(parser.parser.parse_dict(parameters, base.node)),
+        )
+        parameters["value"] = "changed"
+        for snapshot in snapshots:
+            parsed = parser.Parser()
+            parsed.ast = snapshot
+            result = next(parsed.get_dicts_gen())
+            self.assertEqual(result["value"], "42")
+            self.assertEqual(result["reference"], "42")
+            self.assertEqual(result["quoted"], "hello world")
+        with self.assertRaises(parser.ParserError):
+            base.parse_dict({"value": "changed\nbroken ?! value"})
+        original = parser.Parser()
+        original.ast = base
+        self.assertEqual(next(original.get_dicts_gen())["value"], "original")
+
     def test_snapshot_isolation(self):
         base = parser.Parser()
-        base.parse_string("variants:\n    - a:\n    - b:\n")
+        base.parse_str("variants:\n    - a:\n    - b:\n")
         snapshot = base.ast
         expected = list(base.get_dicts_gen())
         left, right = copy.copy(base), copy.copy(base)
         self.assertIs(left.ast, snapshot)
         self.assertIs(right.ast, snapshot)
 
-        left.parse_string("only a\nleft = 1\n")
-        right.parse_string("only b\nright = 2\n")
+        left.parse_str("only a\nleft = 1\n")
+        right.parse_str("only b\nright = 2\n")
         self.assertIsNot(left.ast, snapshot)
         self.assertIsNot(right.ast, snapshot)
         self.assertEqual(list(base.get_dicts_gen()), expected)
@@ -128,7 +157,7 @@ class TreeTest(unittest.TestCase):
 
     def test_interleaved_traversals_and_parsing(self):
         parsed = parser.Parser()
-        parsed.parse_string("""
+        parsed.parse_str("""
             variants:
                 - test1:
                     value = one
@@ -153,7 +182,7 @@ class TreeTest(unittest.TestCase):
         self.assertEqual(next(first), expected[0])
         self.assertEqual(next(second), expected[0])
         # extending a parser must not change either traversal already in progress
-        parsed.parse_string("new_param = later\n")
+        parsed.parse_str("new_param = later\n")
         self.assertEqual(list(second), expected[1:])
         self.assertEqual(list(first), expected[1:])
         self.assertEqual(snapshot.node.dump(0, True), before)
@@ -164,14 +193,14 @@ class TreeTest(unittest.TestCase):
 
     def test_snapshot_isolation_after_failed_traversals(self):
         parsed = parser.Parser()
-        parsed.parse_string("variants:\n    - a:\n    - b:\n")
+        parsed.parse_str("variants:\n    - a:\n    - b:\n")
         snapshot = parsed.ast
         before = snapshot.node.dump(0, True)
         expected = list(parsed.get_dicts_gen())
 
         failed = copy.copy(parsed)
         self.assertIs(failed.ast, snapshot)
-        failed.parse_string("only missing\n")
+        failed.parse_str("only missing\n")
         failed_snapshot = failed.ast
         self.assertIsNot(failed_snapshot, snapshot)
         failed_before = failed_snapshot.node.dump(0, True)
@@ -182,6 +211,216 @@ class TreeTest(unittest.TestCase):
             self.assertIs(parsed.ast, snapshot)
             self.assertEqual(snapshot.node.dump(0, True), before)
             self.assertEqual(list(parsed.get_dicts_gen()), expected)
+
+
+class ParamsTest(unittest.TestCase):
+
+    def test_resume_without_the_original_parser(self):
+        config = parser.Parser()
+        config.parse_str(
+            "variants:\n    - same:\n        value = first\n    - same:\n        value = second\n"
+        )
+        variant = list(config.get_params_gen())[1]
+        expected = variant.get_dict()
+        del config
+        with mock.patch.object(
+            parser, "PreDict", side_effect=AssertionError("Repeated traversal")
+        ):
+            resumed = parser.Parser.from_params(variant)
+            self.assertEqual(resumed.get_params(), expected)
+            self.assertIs(next(resumed.get_params_gen()), variant)
+            self.assertTrue(variant.matches("only same\n"))
+        resumed.parse_dict({"extra": "later"})
+        self.assertEqual(list(resumed.iter_params()), [{**expected, "extra": "later"}])
+        self.assertEqual(variant.get_dict(), expected)
+
+    def test_resumed_siblings_and_prefix_cache_are_independent(self):
+        config = parser.Parser(defaults=True, expand_defaults=["os"])
+        config.parse_str("variants os:\n    - @Fedora:\n    - Ubuntu:\n")
+        variant = list(config.get_params_gen())[1]
+        left = parser.Parser.from_params(variant)
+        right = parser.Parser.from_params(variant)
+        self.assertTrue(left.defaults)
+        self.assertEqual(left.expand_defaults, ["os"])
+        left.parse_dict({"value": "left"})
+        right.parse_dict({"value": "right"})
+        self.assertEqual(left.get_params()["value"], "left")
+        self.assertEqual(right.get_params()["value"], "right")
+        self.assertNotIn("value", variant.get_dict())
+        config.parse_dict({"value": "source"})
+        updated = next(config.get_params_gen())
+        resumed = parser.Parser.from_params(updated)
+        self.assertEqual(resumed.get_params()["value"], "source")
+        fresh = parser.Parser()
+        fresh.parse_dict({"value": "left"})
+        self.assertEqual(fresh.get_params()["name"], "")
+
+    def test_resumed_variants_share_cached_extensions(self):
+        config = parser.Parser()
+        config.parse_str("variants:\n    - a:\n    - b:\n")
+        first, second = list(config.get_params_gen())
+        with tempfile.TemporaryDirectory() as directory:
+            filename = Path(directory, "extension.cfg")
+            filename.write_text("value = extra\n")
+            left = parser.Parser.from_params(first)
+            left.parse_file(str(filename))
+            filename.unlink()
+            right = parser.Parser.from_params(second)
+            right.parse_file(str(filename))
+        self.assertIs(left.ast, right.ast)
+        self.assertEqual(left.get_params()["name"], "a")
+        self.assertEqual(right.get_params()["name"], "b")
+        self.assertEqual(right.get_params()["value"], "extra")
+        self.assertNotIn("value", first.get_dict())
+
+    def test_cached_selection_is_detached(self):
+        config = parser.Parser()
+        config.parse_str("variants:\n    - a:\n    - b:\n")
+        variants = list(config.get_params_gen())
+        self.assertTrue(all(isinstance(item, parser.Params) for item in variants))
+        variant = variants[1]
+        expected = variant.get_dict()
+        changed = variant.get_dict()
+        changed["name"] = "changed"
+        changed["dep"].append("changed")
+        variant.ctx[0].name = "changed"
+        self.assertEqual(variant.get_dict(), expected)
+        selected = config.select(variant)
+        with mock.patch.object(
+            parser, "PreDict", side_effect=AssertionError("Repeated traversal")
+        ):
+            self.assertEqual(list(selected.iter_params()), [expected])
+            self.assertIs(next(selected.get_params_gen()), variant)
+            self.assertEqual(copy.copy(selected).get_params(), expected)
+
+    def test_filters_use_saved_context(self):
+        config = parser.Parser()
+        config.parse_str(
+            "variants os:\n    - Fedora:\n    - Ubuntu:\nvariants:\n    - qcow2:\nonly Fedora\nno raw\n"
+        )
+        variant = next(config.get_params_gen())
+        with mock.patch.object(
+            parser, "PreDict", side_effect=AssertionError("Repeated traversal")
+        ):
+            self.assertTrue(variant.matches("only (os=Fedora)..qcow2\nno raw\n"))
+            self.assertFalse(variant.matches("only Ubuntu\n"))
+            self.assertFalse(variant.matches("no Fedora\n"))
+            self.assertTrue(variant.matches(""))
+        self.assertGreaterEqual(len(variant.only_filters), 2)
+        self.assertEqual(len(variant.no_filters), 1)
+        for invalid in (
+            "value = changed",
+            "variants:\n    - extra:\n",
+            "Fedora:\n    only qcow2\n",
+            "join Fedora",
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                variant.matches(invalid)
+
+    def test_duplicate_names_keep_the_exact_branch(self):
+        config = parser.Parser()
+        config.parse_str(
+            "variants:\n    - same:\n        value = first\n    - same:\n        value = second\n"
+        )
+        variant = list(config.get_params_gen())[1]
+        selected = config.select(variant)
+        selected.parse_dict({"extra": "later"})
+        dictionaries = list(selected.iter_params())
+        self.assertEqual(len(dictionaries), 1)
+        self.assertEqual(dictionaries[0]["value"], "second")
+        self.assertEqual(dictionaries[0]["extra"], "later")
+        self.assertNotIn("extra", variant.get_dict())
+        selected.parse_str("no same\n")
+        self.assertEqual(list(selected.get_dicts_gen()), [])
+        with self.assertRaises(parser.EmptyCartesianProduct):
+            next(selected.get_params_gen())
+
+    def test_joined_selections_survive_extension(self):
+        config = parser.Parser()
+        config.parse_str(
+            """
+            variants:
+                - test1:
+                    value = one
+                    suffix _s1
+                - test2:
+                    value = two
+                    suffix _s2
+            variants:
+                - a:
+                    suffix _sa
+                - b:
+                    suffix _sb
+                    join test1 test2
+            join a b
+        """
+        )
+        expected = list(config.iter_params())
+        variants = list(config.get_params_gen())
+        self.assertEqual([item.get_dict() for item in variants], expected)
+        for variant, dictionary in zip(variants, expected):
+            selected = parser.Parser.from_params(variant)
+            selected.parse_dict({"extra": "later"})
+            self.assertEqual(
+                list(selected.iter_params()), [{**dictionary, "extra": "later"}]
+            )
+            self.assertTrue(variant.matches("only a..b\nno missing\n"))
+            self.assertEqual(
+                ".".join(str(label) for label in variant.ctx), dictionary["name"]
+            )
+
+    def test_new_variants_keep_deferred_conditions(self):
+        config = parser.Parser()
+        config.parse_str(
+            "variants:\n    - a:\n        later:\n            value = deferred\n    - b:\n"
+        )
+        selected = parser.Parser.from_params(next(config.get_params_gen()))
+        selected.parse_str("variants:\n    - later:\n    - other:\n")
+        dictionaries = list(selected.iter_params())
+        self.assertEqual(
+            [item["name"] for item in dictionaries], ["later.a", "other.a"]
+        )
+        self.assertEqual(dictionaries[0]["value"], "deferred")
+        self.assertNotIn("value", dictionaries[1])
+
+    def test_new_join_keeps_existing_choices(self):
+        config = parser.Parser()
+        config.parse_str("variants:\n    - a:\n    - b:\n")
+        selected = config.select(list(config.get_params_gen())[1])
+        selected.parse_str(
+            "variants:\n    - first:\n    - second:\njoin first second\n"
+        )
+        self.assertEqual(
+            [item["name"] for item in selected.iter_params()], ["first.b.second.b"]
+        )
+
+    def test_changed_defaults_do_not_reuse_the_cached_dictionary(self):
+        config = parser.Parser()
+        config.parse_str("variants:\n    - @a:\n    - b:\n")
+        variant = list(config.get_params_gen())[1]
+        selected = config.select(variant)
+        selected.defaults = True
+        self.assertEqual(list(selected.get_dicts_gen()), [])
+        config.defaults = True
+        self.assertEqual(list(config.select(variant).get_dicts_gen()), [])
+        selected.defaults = False
+        with mock.patch.object(
+            parser, "PreDict", side_effect=AssertionError("Repeated traversal")
+        ):
+            self.assertEqual(selected.get_params(), variant.get_dict())
+
+    def test_unrelated_snapshot_and_empty_product(self):
+        config = parser.Parser()
+        config.parse_str("variants:\n    - a:\n")
+        variant = next(config.get_params_gen())
+        with self.assertRaises(ValueError):
+            parser.Parser().select(variant)
+        config.parse_dict({"extra": "later"})
+        with self.assertRaises(ValueError):
+            config.select(variant)
+        config.parse_str("no a\n")
+        with self.assertRaises(parser.EmptyCartesianProduct):
+            next(config.get_params_gen())
 
 
 class NodeTest(unittest.TestCase):
@@ -579,7 +818,7 @@ class PreDictTest(unittest.TestCase):
         )
 
     def test_get_dicts_plain(self):
-        self.parser.parse_string("variants:\n  - test:\n    key = value\n")
+        self.parser.parse_str("variants:\n  - test:\n    key = value\n")
         parent_node = self.parser.node
         node = parent_node.get_children()[0]
         child_node = node.get_children()[0]
@@ -635,7 +874,7 @@ class PreDictTest(unittest.TestCase):
         self.assertEqual(pre_dict.route, [1])
 
     def test_get_dicts_plain_deep(self):
-        self.parser.parse_string("""
+        self.parser.parse_str("""
             k1 = v0
             k2 = v0
             ka = v0
@@ -696,7 +935,7 @@ class PreDictTest(unittest.TestCase):
         self.assertEqual(pre_dict.route, [2])
 
     def test_get_dicts_plain_deep_filtered(self):
-        self.parser.parse_string("""
+        self.parser.parse_str("""
             variants:
                 - test1:
                     k1 = v1
@@ -730,7 +969,7 @@ class PreDictTest(unittest.TestCase):
         self.assertEqual(pre_dict.route, [2])
 
     def test_get_dicts_joined(self):
-        self.parser.parse_string("variants:\n  - test1:\n    key1 = value1\n  - test2:\n    key2 = value2\njoin test1 test2\n")
+        self.parser.parse_str("variants:\n  - test1:\n    key1 = value1\n  - test2:\n    key2 = value2\njoin test1 test2\n")
         filename, linenum, join_filter = self.parser.node.get_content()[-1]
         joins = [(filename, linenum, parser.OnlyFilter([[[parser.Label("test1")]]], join_filter.line)),
                  (filename, linenum, parser.OnlyFilter([[[parser.Label("test2")]]], join_filter.line))]
@@ -763,7 +1002,7 @@ class PreDictTest(unittest.TestCase):
                     config += "variants:\n    - parent:\n        join a b\n"
                 else:
                     config += "join a b\n"
-                parsed.parse_string(config)
+                parsed.parse_str(config)
                 pre_dict = parser.PreDict(
                     ctx=[parser.Label("seed")],
                     shortname=[parser.Label("s")],
@@ -781,7 +1020,7 @@ class PreDictTest(unittest.TestCase):
                 self.assertIsNone(pre_dict.get_dicts())
 
     def test_get_dicts_joined_deep(self):
-        self.parser.parse_string("""
+        self.parser.parse_str("""
             k1 = v0
             k2 = v0
             ka = v0
@@ -889,7 +1128,7 @@ class PreDictTest(unittest.TestCase):
         self.assertIsNone(pre_dict.get_dicts())
 
     def test_get_dicts(self):
-        self.parser.parse_string("""
+        self.parser.parse_str("""
             k1 = v0
             k2 = v0
             ka = v0
@@ -962,7 +1201,7 @@ class PreDictTest(unittest.TestCase):
         self.assertIsNone(pre_dict.joins[0])
 
     def test_get_dicts_copied_predict_state(self):
-        self.parser.parse_string("""
+        self.parser.parse_str("""
             variants:
                 - x:
                     value = x
@@ -996,7 +1235,7 @@ class PreDictTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Pre-dictionary needs at least one node"):
             pre_dict.get_dicts()
 
-        self.parser.parse_string(
+        self.parser.parse_str(
             "variants:\n    - x:\n    - y:\n"
             "variants:\n    - a:\n    - b:\njoin a b\n"
         )
@@ -1019,7 +1258,7 @@ class PreDictTest(unittest.TestCase):
         self.assertEqual(list(self.parser.get_dicts_gen()), [])
 
     def test_get_dicts_single(self):
-        self.parser.parse_string("variants:\n  - test1:\n    key1 = value1\n")
+        self.parser.parse_str("variants:\n  - test1:\n    key1 = value1\n")
         op2 = parser.LSet("key2", "value2")
         self.parser.filename = "testfile"
 
@@ -1042,7 +1281,7 @@ class PreDictTest(unittest.TestCase):
         self.assertIsNone(pre_dict.get_dicts())
 
     def test_get_dicts_join_plain_mix(self):
-        self.parser.parse_string("""
+        self.parser.parse_str("""
             k1 = v0
             k2 = v0
             ka = v0
@@ -1406,6 +1645,211 @@ class ParserTest(unittest.TestCase):
         self.assertEqual(self.parser.expand_defaults, [])
         self.assertIsNone(self.parser.filename)
 
+    def test_input_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            filename = os.path.join(directory, "base.cfg")
+            with open(filename, "w") as handle:
+                handle.write("value = file\n")
+            parsed = parser.Parser(filename)
+        parsed.parse_str("value = string\nextra = retained\n")
+        parsed.parse_dict({"value": "dictionary"})
+        self.assertEqual(
+            str(parsed),
+            "Parsing parameters with the following configuration:\n"
+            f"\tParsed file:\n\t\t{filename}\n"
+            "\tParsed string:\n\t\tvalue = string\n\t\textra = retained\n"
+            "\tParsed dictionary:\n\t\tvalue = dictionary\n",
+        )
+
+    def test_iter_params(self):
+        self.parser.parse_str("variants:\n    - a:\n    - b:\n")
+        self.assertEqual(
+            list(self.parser.iter_params()), list(self.parser.get_dicts_gen())
+        )
+
+    def test_get_params(self):
+        self.parser.parse_str("variants:\n    - a:\n    - b:\n")
+        self.assertIs(type(self.parser.get_params()), dict)
+        self.assertEqual(self.parser.get_params()["name"], "a")
+        self.assertEqual(self.parser.get_params(dict_index=1)["name"], "b")
+        for dict_index in (-1, 2):
+            with self.subTest(dict_index=dict_index):
+                with self.assertRaises(ValueError):
+                    self.parser.get_params(dict_index=dict_index)
+        selected = self.parser.get_params()
+        selected["extra"] = "detached"
+        self.assertNotIn("extra", self.parser.get_params())
+
+    def test_get_params_single_traversal(self):
+        self.parser.parse_str("variants:\n    - a:\n    - b:\n")
+        for verbose in (False, True):
+            with self.subTest(verbose=verbose), redirect_stdout(StringIO()):
+                with mock.patch.object(
+                    parser.Parser, "get_dicts_gen", autospec=True,
+                    side_effect=parser.Parser.get_dicts_gen,
+                ) as get_dicts:
+                    params = self.parser.get_params(dict_index=1, verbose=verbose)
+                self.assertEqual(params["name"], "b")
+                get_dicts.assert_called_once()
+
+    def test_params_empty_product(self):
+        empty = parser.Parser()
+        self.parser.parse_str("variants:\n    - a:\nonly missing\n")
+        for parsed in (empty, self.parser):
+            self.assertEqual(list(parsed.get_dicts_gen()), [])
+            with self.assertRaises(parser.EmptyCartesianProduct):
+                next(parsed.iter_params())
+            for verbose in (False, True):
+                for dict_index in (0, 1, -1):
+                    with self.subTest(verbose=verbose, dict_index=dict_index):
+                        with self.assertRaises(parser.EmptyCartesianProduct) as error:
+                            parsed.get_params(dict_index=dict_index, verbose=verbose)
+                        self.assertIn(str(parsed), str(error.exception))
+
+    def test_get_params_verbose(self):
+        self.parser.parse_str("variants:\n    - a:\n    - b:\n")
+        output = StringIO()
+        with redirect_stdout(output), self.assertLogs(parser.LOG, level="DEBUG") as logs:
+            params = self.parser.get_params(dict_index=1, verbose=True)
+        self.assertEqual(params["name"], "b")
+        self.assertEqual(output.getvalue(), "dict    1:  a\ndict    2:  b\n")
+        self.assertIn(str(self.parser), logs.output[0])
+
+    def test_parsing_steps(self):
+        """Record successful inputs in order, including the constructor."""
+        self.assertEqual(self.parser.steps, ())
+        with tempfile.TemporaryDirectory() as directory:
+            included = os.path.join(directory, "included.cfg")
+            filename = os.path.join(directory, "base.cfg")
+            with open(included, "w") as handle:
+                handle.write("variants:\n    - a:\n    - b:\n")
+            with open(filename, "w") as handle:
+                handle.write("include included.cfg\n")
+            parsed = parser.Parser(filename)
+        # Includes belong to the file step, not separate top-level calls.
+        parsed.parse_str("value = initial\n")
+        parsed.parse_dict({"value": "dictionary"})
+        parsed.parse_str("only a")
+        parsed.parse_str("no b")
+        parsed.parse_dict({"value": "final"})
+        self.assertEqual(parsed.steps, (
+            ("file", filename),
+            ("str", "value = initial\n"),
+            ("dict", "value = dictionary\n"),
+            ("str", "only a"),
+            ("str", "no b"),
+            ("dict", "value = final\n"),
+        ))
+        self.assertEqual(next(parsed.get_dicts_gen())["value"], "final")
+        with self.assertRaises(AttributeError):
+            parsed.steps = ()
+        with self.assertRaises(TypeError):
+            parsed.steps[0] = ("str", "value = replaced")
+
+    def test_copy(self):
+        """Copies share parsed state while options and further steps diverge."""
+        class DerivedParser(parser.Parser):
+            def __init__(self, filename, expand_defaults):
+                super().__init__(filename, expand_defaults=expand_defaults)
+                self.extra = "subclass state"
+
+        options = ["base"]
+        with tempfile.NamedTemporaryFile() as config:
+            config.write(b"variants:\n    - a:\n    - b:\n")
+            config.flush()
+            base = DerivedParser(config.name, options)
+        options.append("external")
+        self.assertEqual(base.expand_defaults, ["base"])
+        # Copying must preserve the subclass without running its constructor
+        # or rereading the file, which has already been removed.
+        left, right = copy.copy(base), copy.copy(base)
+        for branch in (left, right):
+            self.assertIsInstance(branch, DerivedParser)
+            self.assertEqual(branch.extra, base.extra)
+            self.assertEqual(branch.filename, base.filename)
+            self.assertIs(branch.ast, base.ast)
+            self.assertIs(branch.steps, base.steps)
+        left.expand_defaults.append("left")
+        self.assertEqual(base.expand_defaults, ["base"])
+        self.assertEqual(right.expand_defaults, ["base"])
+        left.parse_str("only a")
+        right.parse_str("only b")
+        self.assertEqual(left.steps, base.steps + (("str", "only a"),))
+        self.assertEqual(right.steps, base.steps + (("str", "only b"),))
+        self.assertEqual([d["name"] for d in base.get_dicts_gen()], ["a", "b"])
+        self.assertEqual([d["name"] for d in left.get_dicts_gen()], ["a"])
+        self.assertEqual([d["name"] for d in right.get_dicts_gen()], ["b"])
+
+    def test_failed_parse_preserves_steps(self):
+        """A failed extension leaves the snapshot, history and filename intact."""
+        with tempfile.NamedTemporaryFile() as config:
+            config.write(b"value = original\n")
+            config.flush()
+            parsed = parser.Parser(config.name)
+        snapshot, steps, filename = parsed.ast, parsed.steps, parsed.filename
+        invalid = "value = changed\nbroken ?! value\n"
+        with tempfile.NamedTemporaryFile() as config:
+            config.write(invalid.encode())
+            config.flush()
+            calls = (
+                (parsed.parse_dict, {"value": "changed\nbroken ?! value"}),
+                (parsed.parse_str, invalid),
+                (parsed.parse_file, config.name),
+            )
+            for parse, content in calls:
+                with self.subTest(parse=parse.__name__):
+                    with self.assertRaises(parser.ParserError):
+                        parse(content)
+                    self.assertIs(parsed.ast, snapshot)
+                    self.assertIs(parsed.steps, steps)
+                    self.assertEqual(parsed.filename, filename)
+                    self.assertEqual(next(parsed.get_dicts_gen())["value"], "original")
+
+    def test_parse_dict(self):
+        """Dictionary assignments override earlier inputs and preserve their order."""
+        with tempfile.NamedTemporaryFile(mode="w") as config:
+            config.write("value = file\nfile_only = retained\n")
+            config.flush()
+            parsed = parser.Parser(config.name)
+        parsed.parse_str("value = string\nstring_only = retained\n")
+        parameters = {
+            "value": "dictionary",
+            "reference": "${value}",
+            "quoted": "'hello world'",
+            "equals": "a=b",
+            "empty": "",
+        }
+        parsed.parse_dict(parameters)
+        parameters["value"] = "changed"
+        parameters["later"] = "unparsed"
+        result = next(parsed.get_dicts_gen())
+        self.assertEqual(result["value"], "dictionary")
+        self.assertEqual(result["reference"], "dictionary")
+        self.assertEqual(result["quoted"], "hello world")
+        self.assertEqual(result["equals"], "a=b")
+        self.assertEqual(result["empty"], "")
+        self.assertEqual(result["file_only"], "retained")
+        self.assertEqual(result["string_only"], "retained")
+        self.assertNotIn("later", result)
+        self.assertEqual(parsed.filename, config.name)
+        self.assertEqual(parsed.steps[-1], (
+            "dict",
+            "value = dictionary\nreference = ${value}\nquoted = 'hello world'\n"
+            "equals = a=b\nempty = \n",
+        ))
+
+    def test_parse_str(self):
+        test_string = "variants:\n  - test:\n"
+        self.parser.parse_str(test_string)
+        self.assertEqual(self.parser.node.name, [])
+        self.assertEqual(self.parser.node.get_content(), [])
+        self.assertEqual(len(self.parser.node.get_children()), 1)
+        self.assertEqual(self.parser.node.get_children()[0].name,
+                         [parser.Label("test")])
+        for content_stage in self.parser.node.get_children()[0].get_content():
+            self.assertEqual(content_stage[0], "<string>")
+        self.assertIsNone(self.parser.filename)
+
     def test_parse_file(self):
         with tempfile.NamedTemporaryFile() as temp_file:
             temp_file.write(b"variants:\n  - test:\n")
@@ -1421,20 +1865,63 @@ class ParserTest(unittest.TestCase):
             self.assertEqual(c[0], temp_file_name)
         self.assertEqual(self.parser.filename, temp_file_name)
 
-    def test_parse_string(self):
-        test_string = "variants:\n  - test:\n"
-        self.parser.parse_string(test_string)
-        self.assertEqual(self.parser.node.name, [])
-        self.assertEqual(self.parser.node.get_content(), [])
-        self.assertEqual(len(self.parser.node.get_children()), 1)
-        self.assertEqual(self.parser.node.get_children()[0].name,
-                         [parser.Label("test")])
-        for content_stage in self.parser.node.get_children()[0].get_content():
-            self.assertEqual(content_stage[0], "<string>")
-        self.assertIsNone(self.parser.filename)
+    def test_parse_dict_snapshot_isolation(self):
+        """Dictionary parsing leaves copies and active iterators unchanged."""
+        self.parser.parse_str("variants:\n    - a:\n    - b:\nvalue = original\n")
+        branch = copy.copy(self.parser)
+        expected = list(self.parser.get_dicts_gen())
+        active = self.parser.get_dicts_gen()
+        self.assertEqual(next(active), expected[0])
+        self.parser.parse_dict({"value": "changed"})
+        self.assertEqual(list(active), expected[1:])
+        self.assertEqual(list(branch.get_dicts_gen()), expected)
+        self.assertTrue(all(d["value"] == "changed" for d in self.parser.get_dicts_gen()))
+        self.assertNotEqual(self.parser.steps, branch.steps)
+
+    def test_dictionary_lexer_matches_string_input(self):
+        """Dictionary lines share string lexing, including multiline values."""
+        cases = (
+            {"value": "'hello world'", "reference": "${value}", "equals": "a=b"},
+            {"value": "tabs\tand spaces  \r\n# comment\n\n// comment", "next": "ok"},
+            {"value": "start\nvariants:\n    - a:\n    - b:\n", "next": "ok"},
+            {"value": "first\n\n# comment\nbroken ?! value", "next": "unused"},
+            {"first": "ok\n\n", "second": "next\ninvalid ?! syntax"},
+            {"quoted": "'unterminated", "next": "unused"},
+        )
+        for parameters in cases:
+            with self.subTest(parameters=parameters):
+                text = "".join("%s = %s\n" % item for item in parameters.items())
+                expected = parser.Parser(cache=False)
+                try:
+                    expected.parse_str(text)
+                except (parser.ParserError, parser.LexerError, UnicodeError) as error:
+                    actual = parser.Parser(cache=False)
+                    with self.assertRaises(type(error)) as caught:
+                        actual.parse_dict(parameters)
+                    self.assertEqual(str(caught.exception), str(error))
+                    self.assertEqual(actual.steps, ())
+                else:
+                    actual = parser.Parser(cache=False)
+                    actual.parse_dict(parameters)
+                    self.assertEqual(
+                        list(actual.get_dicts_gen()), list(expected.get_dicts_gen())
+                    )
+        with self.assertRaises(UnicodeEncodeError):
+            parser.Parser(cache=False).parse_dict({"surrogate": "\ud800"})
+
+    def test_parse_empty_dict(self):
+        """Empty dictionaries are successful steps that leave parameters unchanged."""
+        self.parser.parse_dict({})
+        self.assertEqual(self.parser.steps, (("dict", ""),))
+        self.assertEqual(list(self.parser.get_dicts_gen()), [])
+        self.parser.parse_dict({"value": "original"})
+        expected = list(self.parser.get_dicts_gen())
+        self.parser.parse_dict({})
+        self.assertEqual(list(self.parser.get_dicts_gen()), expected)
+        self.assertEqual(self.parser.steps[-1], ("dict", ""))
 
     def test_get_dicts_gen(self):
-        self.parser.parse_string("variants:\n  - test:\n    key = value\n")
+        self.parser.parse_str("variants:\n  - test:\n    key = value\n")
         dicts = list(self.parser.get_dicts_gen())
         self.assertEqual(len(dicts), 1)
         self.assertEqual(dicts[0]["name"], "test")
@@ -1443,7 +1930,7 @@ class ParserTest(unittest.TestCase):
 
     def test_get_dicts_gen_failed(self):
         """Failed filters return no dictionary and node is never affected."""
-        self.parser.parse_string("variants:\n  - test1:\n    key1 = value1\nonly test2\n")
+        self.parser.parse_str("variants:\n  - test1:\n    key1 = value1\nonly test2\n")
         node_id = self.parser.node.id
         before = self.parser.node.dump(0, True)
         with self.assertRaises(StopIteration):
@@ -1451,7 +1938,7 @@ class ParserTest(unittest.TestCase):
         self.assertEqual(self.parser.node.id, node_id)
         self.assertEqual(self.parser.node.dump(0, True), before)
 
-        self.parser.parse_string("""
+        self.parser.parse_str("""
             k1 = v0
             k2 = v0
             ka = v0
@@ -1498,7 +1985,7 @@ class ParserTest(unittest.TestCase):
     def _compare_string_config(self, string: str, reference: dict[str, str], defaults: bool = False) -> None:
         """Check if the parsed dictionaries from a string match reference ones."""
         p = parser.Parser(defaults=defaults)
-        p.parse_string(string)
+        p.parse_str(string)
         self._compare_parser_dictionaries(p, reference)
 
     def test_variants_simple(self):
@@ -1799,7 +2286,7 @@ class ParserTest(unittest.TestCase):
                         if from_file:
                             p.parse_file(temp_file.name)
                         else:
-                            p.parse_string(config)
+                            p.parse_str(config)
                         self.assertEqual(
                             [(d["host_os"], d["guest_os"]) for d in p.get_dicts_gen()],
                             [(host, guest) for host in hosts for guest in guests],
@@ -1829,7 +2316,7 @@ class ParserTest(unittest.TestCase):
         for expand_defaults, systems, modes in cases:
             with self.subTest(expand_defaults=expand_defaults):
                 p = parser.Parser(defaults=True, expand_defaults=expand_defaults)
-                p.parse_string(config)
+                p.parse_str(config)
                 self.assertEqual(
                     [d["name"] for d in p.get_dicts_gen()],
                     [f"client.(guest_os={client}).server.(mode={mode}).(guest_os={server})"
@@ -2803,6 +3290,397 @@ class ParserTest(unittest.TestCase):
                 'k2': 'v2',
             },
         ])
+
+
+class CommandLineTest(unittest.TestCase):
+
+    commands = {
+        "python": [sys.executable, os.path.join(basedir, "parse.py")],
+        "rust": ["cargo", "run", "--quiet", "--bin", "cartconf", "--"],
+    }
+
+    def test_dictionary_overrides_follow_file_and_string_inputs(self):
+        """CLI dictionaries apply last and retain their order and value syntax."""
+        with tempfile.NamedTemporaryFile(mode="w") as config:
+            config.write("value = 0\nkept = yes\n")
+            config.flush()
+            for backend, command in self.commands.items():
+                with self.subTest(backend=backend):
+                    result = subprocess.run(
+                        command
+                        + [
+                            "--repr",
+                            "--dict",
+                            "value=${value}2",
+                            "--dict",
+                            "reference=${value}",
+                            "--dict",
+                            "value=${value}3",
+                            "--dict",
+                            "equals=a=b",
+                            "--dict",
+                            "empty=",
+                            "--dict",
+                            "quoted='hello world'",
+                            config.name,
+                            "--",
+                            "value += 1",
+                        ],
+                        cwd=basedir,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    (parameters,) = ast.literal_eval(result.stdout)
+                    for key, value in {
+                        "value": "0123",
+                        "reference": "012",
+                        "kept": "yes",
+                        "equals": "a=b",
+                        "empty": "",
+                        "quoted": "hello world",
+                    }.items():
+                        self.assertEqual(parameters[key], value)
+
+    def test_malformed_dictionary_assignments_are_rejected(self):
+        """Malformed assignments fail before attempting to open the file."""
+        for backend, command in self.commands.items():
+            for assignment in ("missing_equals", "=missing_key", " =blank_key"):
+                with self.subTest(backend=backend, assignment=assignment):
+                    result = subprocess.run(
+                        command + ["--dict", assignment, "unused.cfg"],
+                        cwd=basedir,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("expected KEY=VALUE", result.stderr)
+
+    def test_dictionary_syntax_errors_are_reported(self):
+        """Invalid dictionary syntax produces a diagnostic and a failing exit."""
+        with tempfile.NamedTemporaryFile(mode="w") as config:
+            config.write("value = original\n")
+            config.flush()
+            for backend, command in self.commands.items():
+                with self.subTest(backend=backend):
+                    result = subprocess.run(
+                        command
+                        + ["--dict", "value=changed\nbroken ?! value", config.name],
+                        cwd=basedir,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("Error:", result.stderr)
+
+
+class ParserCacheTest(unittest.TestCase):
+    def setUp(self):
+        parser.Parser.clear_cache()
+        self.addCleanup(parser.Parser.clear_cache)
+
+    def test_cached_prefixes_and_branches(self):
+        """Reuse files, strings and dictionaries while keeping siblings separate."""
+        with tempfile.TemporaryDirectory() as directory:
+            filename = os.path.join(directory, "base.cfg")
+            Path(directory, "included.cfg").write_text(
+                "variants:\n    - a:\n    - b:\n"
+            )
+            Path(filename).write_text("include included.cfg\n")
+            left = parser.Parser(filename)
+        file_ast = left.ast
+        left.parse_str("only a\n")
+        string_ast = left.ast
+        left.parse_dict({"left": "1"})
+        expected = list(left.get_dicts_gen())
+
+        # Both files are gone: success requires reuse of the cached file prefix.
+        repeated = parser.Parser(filename, debug=True)
+        self.assertIs(repeated.ast, file_ast)
+        self.assertEqual(repeated.filename, filename)
+        repeated.parse_str("only a\n")
+        self.assertIs(repeated.ast, string_ast)
+        right = copy.copy(repeated)
+        repeated.parse_dict({"left": "1"})
+        self.assertIs(repeated.ast, left.ast)
+        self.assertEqual(repeated.steps, left.steps)
+        self.assertEqual(list(repeated.get_dicts_gen()), expected)
+        self.assertTrue(repeated.debug)
+        self.assertFalse(left.debug)
+
+        right.parse_dict({"right": "2"})
+        self.assertNotIn("left", next(right.get_dicts_gen()))
+        self.assertNotIn("right", next(left.get_dicts_gen()))
+        cached_right = parser.Parser(filename)
+        cached_right.parse_str("only a\n")
+        cached_right.parse_dict({"right": "2"})
+        self.assertIs(cached_right.ast, right.ast)
+
+        left.parse_dict({"later": "3"})
+        self.assertEqual(list(repeated.get_dicts_gen()), expected)
+
+    def test_cached_traversals_are_independent(self):
+        """Cached syntax shares neither iterator progress nor failed filters."""
+        config = "variants:\n    - a:\n    - b:\n"
+        first, second = parser.Parser(), parser.Parser()
+        first.parse_str(config)
+        second.parse_str(config)
+        self.assertIs(first.ast, second.ast)
+        expected = list(first.get_dicts_gen())
+        active = first.get_dicts_gen()
+        self.assertEqual(next(active), expected[0])
+        second.parse_str("only missing\n")
+        self.assertEqual(list(second.get_dicts_gen()), [])
+        self.assertEqual(list(active), expected[1:])
+        self.assertEqual(list(first.get_dicts_gen()), expected)
+        restored = parser.Parser()
+        restored.parse_str(config)
+        self.assertIs(restored.ast, first.ast)
+        self.assertEqual(list(restored.get_dicts_gen()), expected)
+
+    def test_cache_options(self):
+        """Defaults and expanded groups select distinct, reusable ASTs."""
+        config = (
+            "variants guest_os [default=linux]:\n"
+            "    - linux:\n    - windows:\n"
+            "variants host_os:\n    - linux:\n    - @windows:\n"
+        )
+        systems = ["linux", "windows"]
+        cases = (
+            (False, [], systems, systems),
+            (True, [], ["windows"], ["linux"]),
+            (True, ["guest_os"], ["windows"], systems),
+            (True, ["host_os"], systems, ["linux"]),
+            (True, ["host_os", "guest_os"], systems, systems),
+        )
+        with tempfile.NamedTemporaryFile(mode="w") as config_file:
+            config_file.write(config)
+            config_file.flush()
+            for from_file in (False, True):
+                for defaults, expanded, hosts, guests in cases:
+                    with self.subTest(
+                        from_file=from_file, defaults=defaults, expanded=expanded
+                    ):
+                        snapshots = []
+                        for _ in range(2):
+                            parsed = parser.Parser(defaults=defaults, expand_defaults=expanded)
+                            if from_file:
+                                parsed.parse_file(config_file.name)
+                            else:
+                                parsed.parse_str(config)
+                            self.assertEqual(
+                                [
+                                    (d["host_os"], d["guest_os"])
+                                    for d in parsed.get_dicts_gen()
+                                ],
+                                [(host, guest) for host in hosts for guest in guests],
+                            )
+                            snapshots.append(parsed.ast)
+                        self.assertIs(snapshots[0], snapshots[1])
+
+    def test_options_are_recorded_for_each_step(self):
+        """Equal final options must not erase differences in prefix options."""
+        config = "variants guest_os [default=linux]:\n    - linux:\n    - windows:\n"
+        snapshots = []
+        cases = ((False, [], 1), (True, ["guest_os"], 2), (True, [], 1))
+        for defaults, expanded, count in cases:
+            with self.subTest(defaults=defaults, expanded=expanded):
+                for repeat in range(2):
+                    parsed = parser.Parser(defaults=defaults, expand_defaults=expanded)
+                    parsed.parse_str(config)
+                    parsed.defaults = True
+                    parsed.expand_defaults.clear()
+                    parsed.parse_dict({"value": "final"})
+                    self.assertEqual(len(list(parsed.get_dicts_gen())), count)
+                    if repeat:
+                        self.assertIs(parsed.ast, snapshots[-1])
+                    else:
+                        for previous in snapshots:
+                            self.assertIsNot(parsed.ast, previous)
+                        snapshots.append(parsed.ast)
+
+    def test_input_order(self):
+        """Identical suffixes following different prefixes use distinct ASTs."""
+        for values in (("one", "two"), ("two", "one")):
+            with self.subTest(values=values):
+                snapshots = []
+                for _ in range(2):
+                    parsed = parser.Parser()
+                    for value in values:
+                        parsed.parse_dict({"value": value})
+                    parsed.parse_str("reference = ${value}\n")
+                    self.assertEqual(
+                        next(parsed.get_dicts_gen())["reference"], values[-1]
+                    )
+                    snapshots.append(parsed.ast)
+                self.assertIs(snapshots[0], snapshots[1])
+
+    def test_dictionary_entry_order(self):
+        """Dictionary entry order affects substitution and the cached prefix."""
+        for entries, expected in (
+            ((("value", "final"), ("reference", "${value}")), "final"),
+            ((("reference", "${value}"), ("value", "final")), "initial"),
+        ):
+            with self.subTest(entries=entries):
+                snapshots = []
+                for _ in range(2):
+                    parsed = parser.Parser()
+                    parsed.parse_dict({"value": "initial"})
+                    parsed.parse_dict(dict(entries))
+                    self.assertEqual(next(parsed.get_dicts_gen())["reference"], expected)
+                    snapshots.append(parsed.ast)
+                self.assertIs(snapshots[0], snapshots[1])
+
+    def test_input_kinds(self):
+        """Dictionary, string and file calls keep their own source history."""
+        with tempfile.NamedTemporaryFile(mode="w") as config:
+            config.write("value = original\n")
+            config.flush()
+            calls = (
+                ("dict", {"value": "original"}),
+                ("str", "include %s\n" % config.name),
+                ("str", "value = original\n"),
+                ("file", config.name),
+            )
+            for kind, content in calls:
+                with self.subTest(kind=kind, content=content):
+                    first, second = parser.Parser(), parser.Parser()
+                    for parsed in (first, second):
+                        getattr(parsed, "parse_" + kind)(content)
+                        self.assertEqual(parsed.steps[0][0], kind)
+                        self.assertEqual(
+                            next(parsed.get_dicts_gen())["value"], "original"
+                        )
+                        self.assertEqual(
+                            parsed.filename, config.name if kind == "file" else None
+                        )
+                    self.assertIs(first.ast, second.ast)
+
+    def test_failed_parse_does_not_poison_cache(self):
+        """Failed extensions preserve the prefix and allow a corrected retry."""
+        parsed = parser.Parser()
+        parsed.parse_dict({"value": "original"})
+        snapshot, steps = parsed.ast, parsed.steps
+        with tempfile.NamedTemporaryFile(mode="w") as config:
+            config.write("value = changed\nbroken ?! value\n")
+            config.flush()
+            for kind, content in (
+                ("dict", {"value": "changed\nbroken ?! value"}),
+                ("str", "value = changed\nbroken ?! value\n"),
+                ("file", config.name),
+            ):
+                with self.subTest(kind=kind):
+                    with self.assertRaises(parser.ParserError):
+                        getattr(parsed, "parse_" + kind)(content)
+                    self.assertIs(parsed.ast, snapshot)
+                    self.assertIs(parsed.steps, steps)
+                    self.assertIsNone(parsed.filename)
+            config.seek(0)
+            config.truncate()
+            config.write("value = corrected\n")
+            config.flush()
+            parsed.parse_file(config.name)
+        repeated = parser.Parser()
+        repeated.parse_dict({"value": "original"})
+        repeated.parse_file(config.name)
+        self.assertIs(repeated.ast, parsed.ast)
+        self.assertEqual(next(repeated.get_dicts_gen())["value"], "corrected")
+
+    def test_bypass_and_clear_cache(self):
+        """Explicit bypass and clearing refresh files and their includes."""
+        with tempfile.TemporaryDirectory() as directory:
+            filename = os.path.join(directory, "base.cfg")
+            included = Path(directory, "included.cfg")
+            Path(filename).write_text("include included.cfg\n")
+            included.write_text("value = original\n")
+            cached = parser.Parser(filename)
+            included.write_text("value = updated\n")
+            fresh = parser.Parser(filename, cache=False)
+            self.assertEqual(next(fresh.get_dicts_gen())["value"], "updated")
+            self.assertIsNot(fresh.ast, cached.ast)
+            self.assertIs(parser.Parser(filename).ast, cached.ast)
+            parser.Parser.clear_cache()
+            refreshed = parser.Parser(filename)
+            self.assertEqual(next(refreshed.get_dicts_gen())["value"], "updated")
+            self.assertIsNot(refreshed.ast, cached.ast)
+            self.assertEqual(next(cached.get_dicts_gen())["value"], "original")
+
+            # The old parser's prefix no longer matches the rebuilt cache.
+            refreshed.parse_dict({"extra": "1"})
+            cached.parse_dict({"extra": "1"})
+            self.assertEqual(next(cached.get_dicts_gen())["value"], "original")
+            self.assertEqual(next(refreshed.get_dicts_gen())["value"], "updated")
+
+    def test_direct_ast_assignment(self):
+        """Manually replaced snapshots neither read nor pollute prefix entries."""
+        source = parser.Parser(cache=False)
+        source.parse_dict({"external": "retained"})
+        for has_prefix in (False, True):
+            with self.subTest(has_prefix=has_prefix):
+                normal = parser.Parser()
+                if has_prefix:
+                    normal.parse_str("value = prefix\n")
+                replaced = copy.copy(normal)
+                normal.parse_dict({"value": "child"})
+                replaced.ast = source.ast
+                replaced.parse_dict({"value": "child"})
+                replaced.parse_dict({"later": "1"})
+                self.assertEqual(next(replaced.get_dicts_gen())["external"], "retained")
+                self.assertNotIn("external", next(normal.get_dicts_gen()))
+                repeated = parser.Parser()
+                if has_prefix:
+                    repeated.parse_str("value = prefix\n")
+                repeated.parse_dict({"value": "child"})
+                self.assertIs(repeated.ast, normal.ast)
+                self.assertNotIn("external", next(repeated.get_dicts_gen()))
+
+    def test_relative_paths(self):
+        """Relative files and includes resolve separately in each working directory."""
+        original_directory = os.getcwd()
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                for value in ("left", "right"):
+                    location = Path(directory, value)
+                    location.mkdir()
+                    (location / "base.cfg").write_text("include included.cfg\n")
+                    (location / "included.cfg").write_text("value = %s\n" % value)
+                    os.chdir(location)
+                    for kind, content in (
+                        ("str", "include included.cfg\n"),
+                        ("file", "base.cfg"),
+                    ):
+                        with self.subTest(value=value, kind=kind):
+                            snapshots = []
+                            for _ in range(2):
+                                parsed = parser.Parser()
+                                getattr(parsed, "parse_" + kind)(content)
+                                self.assertEqual(
+                                    next(parsed.get_dicts_gen())["value"], value
+                                )
+                                snapshots.append(parsed.ast)
+                            self.assertIs(snapshots[0], snapshots[1])
+                    os.chdir(original_directory)
+        finally:
+            os.chdir(original_directory)
+
+    def test_thread_isolation(self):
+        """Independent threads cache locally because Rust ASTs are not sendable."""
+        main = parser.Parser()
+        main.parse_dict({"value": "shared input"})
+
+        def parse_in_worker():
+            first, second = parser.Parser(), parser.Parser()
+            first.parse_dict({"value": "shared input"})
+            second.parse_dict({"value": "shared input"})
+            return next(second.get_dicts_gen())["value"], first.ast is second.ast
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            self.assertEqual(
+                executor.submit(parse_in_worker).result(), ("shared input", True)
+            )
+        repeated = parser.Parser()
+        repeated.parse_dict({"value": "shared input"})
+        self.assertIs(repeated.ast, main.ast)
 
 
 if __name__ == '__main__':
